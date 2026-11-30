@@ -23,13 +23,27 @@
  *
  */
 
-#ifndef CDC_UART_H
-#define CDC_UART_H
+#ifndef CDC_UART_ATE_H
+#define CDC_UART_ATE_H
 
-void cdc_thread(void *ptr);
-void cdc_uart_init(void);
-bool cdc_task(void);
+#include <stdbool.h>
+#include <stdint.h>
 
-extern TaskHandle_t uart_taskhandle;
+#include "FreeRTOS.h"
+#include "task.h"
+#include "tusb.h"
+
+void cdc_uart_ate_thread(void *ptr);
+void cdc_uart_ate_init(void);
+bool cdc_uart_ate_task(void);
+
+// Per-port handlers for the shared tud_cdc_*_cb() dispatchers in main.c
+// (the global TinyUSB callbacks are weak and cannot be defined once per
+// CDC-UART bridge file, since all bridges share the same CDC class driver).
+void cdc_uart_ate_line_coding_cb(cdc_line_coding_t const *line_coding);
+void cdc_uart_ate_line_state_cb(bool dtr, bool rts);
+void cdc_uart_ate_send_break_cb(uint16_t wValue);
+
+extern TaskHandle_t uart_ate_taskhandle;
 
 #endif

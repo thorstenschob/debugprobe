@@ -273,29 +273,11 @@ void dap_thread(void *ptr)
 	} while (1);
 }
 
-usbd_class_driver_t const _dap_edpt_driver =
-{
-		.init = dap_edpt_init,
-		.deinit = dap_edpt_deinit,
-		.reset = dap_edpt_reset,
-		.open = dap_edpt_open,
-		.control_xfer_cb = dap_edpt_control_xfer_cb,
-		.xfer_cb = dap_edpt_xfer_cb,
-		.sof = NULL,
-#if CFG_TUSB_DEBUG >= 2
-		.name = "DAP ENDPOINT"
-#endif
-};
-
-static usbd_class_driver_t const _edpt_drivers[] = {
-	_dap_edpt_driver,
-	usb_reset_interface_driver,
-};
-
-// Add the custom driver to the tinyUSB stack
-usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count)
-{
-	*driver_count = sizeof(_edpt_drivers) / sizeof(_edpt_drivers[0]);
-	return _edpt_drivers;
-}
+// _dap_edpt_driver is defined in tusb_edpt_handler.h (header-static, see
+// comment there, mirroring usb_reset_interface_driver's own pattern).
+// usbd_app_driver_get_cb() (registering this driver + usb_reset_interface_driver
+// with TinyUSB) lives in main.c, not here: that function must be
+// unconditional (compiled regardless of USB_DAP_ENABLE), since the Reset
+// interface - claimed via usb_reset_interface_driver - is present in both
+// build variants. This file is only compiled when USB_DAP_ENABLE is ON.
 

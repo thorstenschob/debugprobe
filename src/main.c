@@ -40,28 +40,41 @@
 
 #include "probe_config.h"
 #include "probe.h"
-#include "cdc_uart.h"
-#include "autobaud.h"
+#include "cdc_uart_dut.h"
+#include "cdc_uart_ate.h"
+#include "i2c_bridge.h"
 #include "get_serial.h"
+#include "device/usbd_pvt.h"
+#include "pico/usb_reset.h"
+#if USB_DAP_ENABLE
 #include "tusb_edpt_handler.h"
 #include "DAP.h"
+#endif
 #include "hardware/structs/usb.h"
 
-// UART0 for debugprobe debug
-// UART1 for debugprobe to target device
+// UART0 for the ATE-side CDC bridge (cdc_uart_ate)
+// UART1 for the DUT-side CDC bridge (cdc_uart_dut)
 
-static uint8_t TxDataBuffer[CFG_TUD_HID_EP_BUFSIZE];
-static uint8_t RxDataBuffer[CFG_TUD_HID_EP_BUFSIZE];
+#if USB_DAP_ENABLE
+// DAP command/response buffers, sized to the DAP packet size (CFG_TUD_HID
+// is disabled in this build - see tusb_config.h - so CFG_TUD_HID_EP_BUFSIZE
+// is not available here).
+static uint8_t TxDataBuffer[DAP_PACKET_SIZE];
+static uint8_t RxDataBuffer[DAP_PACKET_SIZE];
+#endif
 
 #define THREADED 1
 
-#define UART_TASK_PRIO (tskIDLE_PRIORITY + 3)
-#define TUD_TASK_PRIO  (tskIDLE_PRIORITY + 2)
-#define DAP_TASK_PRIO  (tskIDLE_PRIORITY + 1)
-
-#define AUTOBAUD_TASK_PRIO  (tskIDLE_PRIORITY + 1)
+#define UART_DUT_TASK_PRIO (tskIDLE_PRIORITY + 3)
+#define UART_ATE_TASK_PRIO (tskIDLE_PRIORITY + 3)
+#define I2C_TASK_PRIO      (tskIDLE_PRIORITY + 2)
+#define TUD_TASK_PRIO      (tskIDLE_PRIORITY + 2)
+#define DAP_TASK_PRIO      (tskIDLE_PRIORITY + 1)
 
 TaskHandle_t dap_taskhandle, tud_taskhandle, mon_taskhandle;
+// uart_dut_taskhandle / uart_ate_taskhandle are defined in cdc_uart_dut.c /
+// cdc_uart_ate.c respectively (declared extern via their headers above).
+extern TaskHandle_t i2c_taskhandle; // defined in i2c_bridge.c
 
 static int was_configured;
 
@@ -118,7 +131,13 @@ void usb_thread(void *ptr)
     TickType_t wake;
     wake = xTaskGetTickCount();
     do {
+#ifdef PROBE_TUSB_HW_Trigger
+        gpio_put(PROBE_TUSB_HW_Trigger, 1);
+#endif
         tud_task();
+#ifdef PROBE_TUSB_HW_Trigger
+        gpio_put(PROBE_TUSB_HW_Trigger, 0);
+#endif
 #ifdef PROBE_USB_CONNECTED_LED
         if (!gpio_get(PROBE_USB_CONNECTED_LED) && tud_ready())
             gpio_put(PROBE_USB_CONNECTED_LED, 1);
@@ -149,12 +168,20 @@ int main(void) {
     bi_decl_config();
 
     board_init();
+#ifdef PROBE_TUSB_HW_Trigger
+    gpio_init(PROBE_TUSB_HW_Trigger);
+    gpio_set_dir(PROBE_TUSB_HW_Trigger, GPIO_OUT);
+#endif
     usb_serial_init();
-    cdc_uart_init();
+    cdc_uart_dut_init();
+    cdc_uart_ate_init();
+    i2c_bridge_init();
     tusb_init();
     stdio_uart_init();
 
+#if USB_DAP_ENABLE
     DAP_Setup();
+#endif
 
     probe_info("Welcome to debugprobe!\n");
 
@@ -174,9 +201,11 @@ int main(void) {
 
     while (!THREADED) {
         tud_task();
-        cdc_task();
+        cdc_uart_dut_task();
+        cdc_uart_ate_task();
+        i2c_bridge_task();
 
-#if (PROBE_DEBUG_PROTOCOL == PROTO_DAP_V2)
+#if USB_DAP_ENABLE && (PROBE_DEBUG_PROTOCOL == PROTO_DAP_V2)
         if (tud_vendor_available()) {
             uint32_t resp_len;
             tud_vendor_read(RxDataBuffer, sizeof(RxDataBuffer));
@@ -189,34 +218,23 @@ int main(void) {
     return 0;
 }
 
-uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen)
-{
-  // TODO not Implemented
-  (void) itf;
-  (void) report_id;
-  (void) report_type;
-  (void) buffer;
-  (void) reqlen;
+// Note: this build always disables CFG_TUD_HID (see tusb_config.h) since the
+// DAP transport is the Vendor/Bulk interface (PROTO_DAP_V2), not HID
+// (PROTO_DAP_V1) - so no tud_hid_*_report_cb() definitions are needed here.
 
-  return 0;
-}
-
-void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const* RxDataBuffer, uint16_t bufsize)
-{
-  uint32_t response_size = TU_MIN(CFG_TUD_HID_EP_BUFSIZE, bufsize);
-
-  // This doesn't use multiple report and report ID
-  (void) itf;
-  (void) report_id;
-  (void) report_type;
-
-  DAP_ProcessCommand(RxDataBuffer, TxDataBuffer);
-
-  tud_hid_report(0, TxDataBuffer, response_size);
-}
-
-#if (PROBE_DEBUG_PROTOCOL == PROTO_DAP_V2)
+// tud_vendor_control_xfer_cb() is unconditional (not gated on USB_DAP_ENABLE):
+// TinyUSB's usbd.c routes ALL vendor-type control requests here directly,
+// independent of CFG_TUD_VENDOR/whether a Vendor interface exists. Windows'
+// MS OS 2.0 "get descriptor set" request (bRequest=1, wIndex=7) is such a
+// request, and must be served here whenever our BOS descriptor advertises
+// MS OS 2.0 support (USB_DAP_ENABLE and/or PROBE_RESET_INTERFACE_ENABLE -
+// see usb_descriptors.c's NEED_MS_OS_20). Advertising it without serving it
+// here stalls the request and breaks Windows' whole enumeration of the
+// device. desc_ms_os_20 only exists in usb_descriptors.c under that same
+// condition, so the reference here must be gated identically.
+#if USB_DAP_ENABLE || PROBE_RESET_INTERFACE_ENABLE
 extern uint8_t const desc_ms_os_20[];
+#endif
 
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request)
 {
@@ -229,6 +247,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
       switch (request->bRequest)
       {
         case 1:
+#if USB_DAP_ENABLE || PROBE_RESET_INTERFACE_ENABLE
           if ( request->wIndex == 7 )
           {
             // Get Microsoft OS 2.0 compatible descriptor
@@ -240,6 +259,9 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
           {
             return false;
           }
+#else
+          return false;
+#endif
 
         default: break;
       }
@@ -250,18 +272,95 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
   // stall unknown request
   return false;
 }
+
+// --- Application class driver registration -----------------------------
+//
+// usbd_app_driver_get_cb() registers TinyUSB "application" class drivers -
+// i.e. drivers for interfaces not covered by a built-in CFG_TUD_* class.
+// This must be unconditional (not gated on USB_DAP_ENABLE): the Reset
+// interface (usb_reset_interface_driver, for pico_usb_reset), when present,
+// is present regardless of USB_DAP_ENABLE (see usb_descriptors.c), so it
+// must always be claimed here if PROBE_RESET_INTERFACE_ENABLE, or TinyUSB's
+// process_set_config() fails to find a driver for it and the whole device
+// fails SET_CONFIGURATION (confirmed on real hardware: USB_DAP_ENABLE=OFF
+// builds were not recognized by Windows at all before this fix, because
+// this registration used to live in tusb_edpt_handler.c, which is only
+// compiled when USB_DAP_ENABLE is ON). _dap_edpt_driver (claims the DAP
+// Vendor interface) is only added when that interface actually exists.
+//
+// PROBE_RESET_INTERFACE_ENABLE independently toggles the Reset interface
+// (pico_usb_reset) - added as a diagnostic/isolation knob while tracking
+// down a real-hardware-only USB enumeration failure specific to the
+// USB_DAP_ENABLE=ON + Reset-interface-present combination; see
+// AI_AGENT_INFO.md "Known limitations" for the investigation.
+
+#if USB_DAP_ENABLE && PROBE_RESET_INTERFACE_ENABLE
+static usbd_class_driver_t const _app_drivers[] = {
+  _dap_edpt_driver,
+  usb_reset_interface_driver,
+};
+#elif USB_DAP_ENABLE && !PROBE_RESET_INTERFACE_ENABLE
+static usbd_class_driver_t const _app_drivers[] = {
+  _dap_edpt_driver,
+};
+#elif !USB_DAP_ENABLE && PROBE_RESET_INTERFACE_ENABLE
+static usbd_class_driver_t const _app_drivers[] = {
+  usb_reset_interface_driver,
+};
 #endif
+
+#if USB_DAP_ENABLE || PROBE_RESET_INTERFACE_ENABLE
+usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count)
+{
+  *driver_count = sizeof(_app_drivers) / sizeof(_app_drivers[0]);
+  return _app_drivers;
+}
+#endif
+
+// --- CDC callback dispatchers -----------------------------------------
+//
+// TinyUSB's tud_cdc_line_coding_cb()/tud_cdc_line_state_cb()/
+// tud_cdc_send_break_cb() are global (one weak symbol each, taking the CDC
+// interface number as a parameter), not per-port callbacks. With three CDC
+// bridges sharing the same CDC class driver, only one definition can exist;
+// dispatch by itf to the per-port handlers in cdc_uart_dut.c/cdc_uart_ate.c.
+// CDC_I2C (the I2C bridge) has no UART line settings and needs no handler.
+
+void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const* line_coding)
+{
+  if (itf == CDC_UART_DUT)
+    cdc_uart_dut_line_coding_cb(line_coding);
+  else if (itf == CDC_UART_ATE)
+    cdc_uart_ate_line_coding_cb(line_coding);
+}
+
+void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
+{
+  if (itf == CDC_UART_DUT)
+    cdc_uart_dut_line_state_cb(dtr, rts);
+  else if (itf == CDC_UART_ATE)
+    cdc_uart_ate_line_state_cb(dtr, rts);
+}
+
+void tud_cdc_send_break_cb(uint8_t itf, uint16_t wValue)
+{
+  if (itf == CDC_UART_DUT)
+    cdc_uart_dut_send_break_cb(wValue);
+  else if (itf == CDC_UART_ATE)
+    cdc_uart_ate_send_break_cb(wValue);
+}
 
 void tud_suspend_cb(bool remote_wakeup_en)
 {
   probe_info("Suspended\n");
   /* Were we actually configured? If not, threads don't exist */
   if (was_configured) {
-	  vTaskSuspend(uart_taskhandle);
-	  vTaskSuspend(dap_taskhandle);
-    if (autobaud_running)
-      autobaud_wait_stop();
-    vTaskSuspend(autobaud_taskhandle);
+    vTaskSuspend(uart_dut_taskhandle);
+    vTaskSuspend(uart_ate_taskhandle);
+    vTaskSuspend(i2c_taskhandle);
+#if USB_DAP_ENABLE
+    vTaskSuspend(dap_taskhandle);
+#endif
   }
   /* slow down clk_sys for power saving ? */
 }
@@ -270,23 +369,28 @@ void tud_resume_cb(void)
 {
   probe_info("Resumed\n");
   if (was_configured) {
-    vTaskResume(uart_taskhandle);
+    vTaskResume(uart_dut_taskhandle);
+    vTaskResume(uart_ate_taskhandle);
+    vTaskResume(i2c_taskhandle);
+#if USB_DAP_ENABLE
     vTaskResume(dap_taskhandle);
-    vTaskResume(autobaud_taskhandle);
+#endif
   }
 }
 
 void tud_unmount_cb(void)
 {
   probe_info("Disconnected/reset\n");
-  vTaskSuspend(uart_taskhandle);
+  vTaskSuspend(uart_dut_taskhandle);
+  vTaskSuspend(uart_ate_taskhandle);
+  vTaskSuspend(i2c_taskhandle);
+  vTaskDelete(uart_dut_taskhandle);
+  vTaskDelete(uart_ate_taskhandle);
+  vTaskDelete(i2c_taskhandle);
+#if USB_DAP_ENABLE
   vTaskSuspend(dap_taskhandle);
-  vTaskDelete(uart_taskhandle);
   vTaskDelete(dap_taskhandle);
-  if (autobaud_running)
-    autobaud_wait_stop();
-  vTaskSuspend(autobaud_taskhandle);
-  vTaskDelete(autobaud_taskhandle);
+#endif
   was_configured = 0;
 }
 
@@ -294,16 +398,21 @@ void tud_mount_cb(void)
 {
   probe_info("Connected, Configured: %d\n", !!was_configured);
   if (!was_configured) {
-    /* UART needs to preempt USB as if we don't, characters get lost */
-    xTaskCreate(cdc_thread, "UART", configMINIMAL_STACK_SIZE, NULL, UART_TASK_PRIO, &uart_taskhandle);
+    /* UART bridges need to preempt USB as if we don't, characters get lost */
+    xTaskCreate(cdc_uart_dut_thread, "UART_DUT", configMINIMAL_STACK_SIZE, NULL, UART_DUT_TASK_PRIO, &uart_dut_taskhandle);
+    xTaskCreate(cdc_uart_ate_thread, "UART_ATE", configMINIMAL_STACK_SIZE, NULL, UART_ATE_TASK_PRIO, &uart_ate_taskhandle);
+    xTaskCreate(i2c_bridge_thread, "I2C", configMINIMAL_STACK_SIZE, NULL, I2C_TASK_PRIO, &i2c_taskhandle);
+#if USB_DAP_ENABLE
     /* Lowest priority thread is debug - need to shuffle buffers before we can toggle swd... */
     xTaskCreate(dap_thread, "DAP", configMINIMAL_STACK_SIZE, NULL, DAP_TASK_PRIO, &dap_taskhandle);
-    /* Autobaud detection using PIO as a frequency counter */
-    xTaskCreate(autobaud_thread, "ABR", configMINIMAL_STACK_SIZE, NULL, AUTOBAUD_TASK_PRIO, &autobaud_taskhandle);
+#endif
 #if(configNUMBER_OF_CORES > 1)
-    vTaskCoreAffinitySet(autobaud_taskhandle, (1 << 1));
+#if USB_DAP_ENABLE
     vTaskCoreAffinitySet(dap_taskhandle, (1 << 1));
-    vTaskCoreAffinitySet(uart_taskhandle, (1 << 0));
+#endif
+    vTaskCoreAffinitySet(uart_dut_taskhandle, (1 << 0));
+    vTaskCoreAffinitySet(uart_ate_taskhandle, (1 << 0));
+    vTaskCoreAffinitySet(i2c_taskhandle, (1 << 0));
 #endif
     was_configured = 1;
   }

@@ -29,11 +29,12 @@
 #include "pico/stdlib.h"
 #if defined(RASPBERRYPI_DEBUG_PROBE)
 #include "board_debug_probe_config.h"
-#elif defined(RASPBERRYPI_PICO) || defined(RASPBERRYPI_PICO2)
+#elif defined(RASPBERRYPI_PICO) || defined(RASPBERRYPI_PICO2) || defined(RASPBERRYPI_PICO_W) || defined(RASPBERRYPI_PICO2_W)
 #include "board_pico_config.h"
 #else
 #error Unsupported board
-//#include "board_example_config.h"
+// #include "board_example_config.h"
+
 #endif
 
 #endif

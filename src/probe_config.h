@@ -63,6 +63,12 @@ do { \
 #define probe_dump(format,...) ((void)0)
 #endif
 
+// Set via the CMake USB_DAP_ENABLE option (see CMakeLists.txt); default here
+// is only a safety net for tooling that compiles this header in isolation.
+#ifndef USB_DAP_ENABLE
+#define USB_DAP_ENABLE 1
+#endif
+
 #include "board_config.h"
 
 // Add the configuration to binary information

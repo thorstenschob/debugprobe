@@ -47,4 +47,8 @@
 
 #define PROBE_PRODUCT_STRING "Debugprobe on Pico (CMSIS-DAP)"
 
+// this local overlay: adds the DUT/ATE UART and I2C
+// board config stays close to raspberrypi/debugprobe.
+#include "board_pico_local_config.h"
+
 #endif
